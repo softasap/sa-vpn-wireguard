@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+# OpenRC wrapper for wg-quick instances shipped by sa-vpn-wireguard
+# (wireguard-tools-wg-quick provides no init script). Symlink this file
+# as /etc/init.d/wg-quick.wg0 to manage /etc/wireguard/wg0.conf.
+
+description="WireGuard VPN interface via wg-quick ($SVCNAME)"
+
+INSTANCE="${RC_SVCNAME#*.}"
+CONFIG="/etc/wireguard/${INSTANCE}.conf"
+
+depend() {
+    need net
+    use dns
+}
+
+checkconfig() {
+    if [ ! -f "$CONFIG" ]; then
+        eerror "WireGuard config $CONFIG not found"
+        return 1
+    fi
+}
+
+start_pre() {
+    checkconfig
+}
+
+start() {
+    ebegin "Bringing up WireGuard interface $INSTANCE"
+    wg-quick up "$INSTANCE"
+    eend $?
+}
+
+stop() {
+    ebegin "Taking down WireGuard interface $INSTANCE"
+    wg-quick down "$INSTANCE"
+    eend $?
+}

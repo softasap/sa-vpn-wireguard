@@ -1,0 +1,7 @@
+---
+# Role-under-test scenario overrides.
+# wg_vpn_external_address: the guessed default (ansible_default_ipv4) is
+# the VM's own address — fine for the netns handshake probe.
+wg_users:
+  - name: testpeer
+    client_peer_address: "192.168.44.31/32"

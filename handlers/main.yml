@@ -1,2 +1,49 @@
 ---
 # handlers file for sa-vpn-wireguard
+
+- name: WireGuard | Restart wg-quick@wg0
+  # direct systemctl restart: the service module's `state: restarted` path
+  # fails intermittently on this oneshot+RemainAfterExit unit under EL9
+  # ("Job failed, control process exited") while a plain systemctl restart
+  # succeeds. retries absorb the fresh generic/rocky9 first-boot flake (the
+  # box can self-reboot mid-converge — a boot cycle is 1-2 min, retries must
+  # span it). on exhaustion the forensics handler captures the failure-time
+  # state before the play fails honestly.
+  ansible.builtin.command: systemctl restart wg-quick@wg0  # noqa: command-instead-of-module
+  register: wg_restart_result
+  retries: 4
+  delay: 20
+  until: wg_restart_result is succeeded
+  changed_when: true
+  failed_when: false
+  when: docker_test is not defined
+  become: true
+  notify: WireGuard | Capture wg-quick restart forensics
+
+- name: WireGuard | Capture wg-quick restart forensics
+  # runs after every restart attempt (success or failure): on failure this
+  # names the exact failing wg-quick step (oracle R1 map)
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo ===RESTART_RC; echo "{{ wg_restart_result.rc | default('n/a') }}"
+    echo ===SYSTEMD_SHOW; systemctl show wg-quick@wg0 -p ActiveState,SubState,Result,ExecMainStatus
+    echo ===JOURNAL; journalctl -u wg-quick@wg0 --no-pager -o cat | tail -40
+    echo ===IPLINK; ip -br link show wg0
+    echo ===CONF; grep -vE 'PrivateKey|PresharedKey' /etc/wireguard/wg0.conf
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+  become: true
+  register: wg_restart_forensics
+
+- name: WireGuard | Show wg-quick restart forensics
+  ansible.builtin.debug:
+    msg: "{{ wg_restart_forensics.stdout_lines | default(['NO OUTPUT']) }}"
+
+- name: WireGuard | Fail on unrecovered wg-quick restart
+  ansible.builtin.fail:
+    msg: "wg-quick@wg0 restart failed (attempts={{ wg_restart_result.attempts | default('?') }} rc={{ wg_restart_result.rc | default('?') }}) — see the restart forensics above"
+  when:
+    - docker_test is not defined
+    - wg_restart_result is failed

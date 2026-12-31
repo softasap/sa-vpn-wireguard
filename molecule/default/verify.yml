@@ -1,0 +1,310 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# wireguard SERVER acceptance (real kernels):
+#   1. wg0 present with a listen port and a public key (wg show)
+#   2. wg-quick@wg0 active+enabled (systemd); openrc wg-quick.wg0 on alpine
+#   3. UDP listener on the WG port (role default 51820)
+#   4. REAL handshake on Debian-family hosts: a client wireguard interface
+#      inside a network namespace on the SAME VM, AllowedIPs scoped to a
+#      single /32 — the netns has no default route, so nothing can hijack
+#      molecule's ssh; bounded wait for latest-handshake > 0, ping round
+#      trip through the tunnel, then teardown
+#   5. key hygiene: private key material 0600
+- name: Verify wireguard installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wg_service_name: "{{ 'wg-quick@wg0' if ansible_os_family != 'Alpine' else 'wg-quick.wg0' }}"
+    wg_test_peer_conf: /etc/wireguard/out/testpeer.conf
+    wg_test_server_ip: "192.168.44.1"
+    wg_test_client_ip: "192.168.44.31/32"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert wireguard-tools package present
+      ansible.builtin.assert:
+        that:
+          - >-
+            'wireguard-tools' in ansible_facts.packages
+            or 'wireguard-tools-wg-quick' in ansible_facts.packages
+        fail_msg: "wireguard-tools package is not installed"
+        success_msg: "wireguard-tools package is installed"
+
+    - name: Verify | Stat wireguard layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: wg_layout
+      loop:
+        - /usr/bin/wg
+        - /usr/bin/wg-quick
+        - /etc/wireguard/wg0.conf
+        - /etc/wireguard/server.private
+        - "{{ wg_test_peer_conf }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert wireguard layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ wg_layout.results }}"
+
+    - name: Verify | Assert key material is 0600
+      ansible.builtin.assert:
+        that:
+          - item.stat.mode == '0600'
+        fail_msg: "{{ item.item }} has mode {{ item.stat.mode }} (expected 0600)"
+        success_msg: "{{ item.item }} has sane 0600 permissions"
+      loop: "{{ wg_layout.results }}"
+      when: >-
+        item.item is search('server.private')
+        or item.item is search('testpeer.conf')
+        or item.item is search('wg0.conf')
+
+    - name: Verify | Show wireguard interface state
+      ansible.builtin.command: wg show wg0
+      changed_when: false
+      register: wg_show_state
+
+    - name: Verify | Assert wg0 has a public key, a listen port and a peer
+      ansible.builtin.assert:
+        that:
+          - "'public key:' in wg_show_state.stdout"
+          - "'listening port:' in wg_show_state.stdout"
+          - "'peer:' in wg_show_state.stdout"
+        fail_msg: "wg0 is not a configured wireguard interface"
+        success_msg: "wg0 configured (public key + listen port + peer present)"
+
+    - name: Verify | Assert wg0 carries the role tunnel address
+      # degraded wg0 (no Address) must not pass — role default
+      # wg_vpn_network = 192.168.44.1/24 (verify plays do not see role defaults)
+      ansible.builtin.command: ip -4 addr show dev wg0
+      changed_when: false
+      register: wg0_addr
+
+    - name: Verify | Assert tunnel address on wg0
+      ansible.builtin.assert:
+        that:
+          - "'inet 192.168.44.' in wg0_addr.stdout"
+        fail_msg: "wg0 has no tunnel address (degraded config?)"
+        success_msg: "wg0 carries the tunnel address (192.168.44.1/24)"
+
+    - name: Verify | Assert the wg0 NAT rule exists
+      # iptables -C succeeds (rc 0) when the rule is present; PostUp installed it
+      ansible.builtin.command: "iptables -t nat -C POSTROUTING -o {{ ansible_default_ipv4.interface }} -j MASQUERADE"
+      changed_when: false
+      register: wg_nat_rule
+      failed_when: false
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert NAT MASQUERADE rule present
+      ansible.builtin.assert:
+        that:
+          - wg_nat_rule.rc == 0
+        fail_msg: "the wg0 MASQUERADE NAT rule is missing (PostUp did not run?)"
+        success_msg: "wg0 MASQUERADE NAT rule present ({{ ansible_default_ipv4.interface }})"
+
+    - name: Verify | Assert the test peer is registered with its /32
+      ansible.builtin.shell: "wg show wg0 allowed-ips | grep -c '192.168.44.31/32'"
+      changed_when: false
+      register: wg_test_peer_allowed
+      # noqa: command-instead-of-shell
+
+    - name: Verify | Assert test peer allowed-ips present
+      ansible.builtin.assert:
+        that:
+          - wg_test_peer_allowed.stdout | int >= 1
+        fail_msg: "test peer 192.168.44.31/32 is not registered on wg0"
+        success_msg: "test peer registered with AllowedIPs 192.168.44.31/32"
+
+    - name: Verify | Assert service is active (systemd)
+      # systemctl queries instead of service_facts (inconsistent unit mapping)
+      # retry window: the generic/rocky9 box cycles early-boot states — the
+      # functional state (address/NAT/listener asserts below) is authoritative
+      ansible.builtin.command: systemctl is-active wg-quick@wg0
+      changed_when: false
+      register: wg_service_active
+      until: wg_service_active.stdout | trim == 'active'
+      retries: 10
+      delay: 20
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled wg-quick@wg0
+      changed_when: false
+      register: wg_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert wg-quick service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - wg_service_active.stdout | trim == 'active'
+          - wg_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "wg-quick@wg0 service is not running/enabled"
+        success_msg: "wg-quick@wg0 service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert wg-quick service status (openrc/alpine)
+      # service_facts crashes on openrc — plain rc-service query instead
+      ansible.builtin.command: rc-service wg-quick.wg0 status
+      changed_when: false
+      register: wg_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert wg-quick service started (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - wg_openrc_status.rc == 0
+        fail_msg: "wg-quick.wg0 openrc service is not started"
+        success_msg: "wg-quick.wg0 openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect UDP listeners (ss)
+      ansible.builtin.command: ss -uln
+      changed_when: false
+      register: wg_listeners_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect UDP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -uln
+      changed_when: false
+      register: wg_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert VPN port 51820/udp is bound
+      vars:
+        wg_listener_dump: "{{ wg_listeners_ss.stdout if ansible_os_family != 'Alpine' else wg_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':51820' in wg_listener_dump"
+        fail_msg: "no listener bound on the VPN port 51820/udp"
+        success_msg: "wireguard listener bound on 51820/udp"
+
+    # ---- REAL handshake (Debian family: ubuntu2404, debian13) ----
+    # A client wireguard interface in a network namespace on the SAME VM.
+    # Safety: the netns has NO default route and the client config's
+    # AllowedIPs is a single /32 — routing cannot leak past the netns, so
+    # molecule's ssh is never affected. Teardown deletes the netns.
+    - name: Verify | Acceptance | Clean up any stale test netns
+      # ip netns del cascades: deleting the netns deletes the veth peer
+      # inside it, and the kernel auto-deletes the root-side pair member
+      ansible.builtin.command: ip netns del wgtest
+      changed_when: true
+      failed_when: false
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Create the test network namespace
+      ansible.builtin.command: ip netns add wgtest
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Wire the veth pair into the netns
+      # ifnames must be <= 15 chars (veth-wgtest-peer is 16 — the kernel
+      # rejects it and the pair silently never exists); set -e makes any
+      # step fail the task (a shell fails only on its LAST command)
+      ansible.builtin.shell: |
+        set -e
+        ip link add wg-veth0 type veth peer name wg-veth0p
+        ip link set wg-veth0p netns wgtest
+        ip addr add 10.200.200.1/24 dev wg-veth0
+        ip link set wg-veth0 up
+        ip netns exec wgtest ip addr add 10.200.200.2/24 dev wg-veth0p
+        ip netns exec wgtest ip link set wg-veth0p up
+        ip netns exec wgtest ip link set lo up
+        ip netns exec wgtest ping -c 1 -W 2 10.200.200.1
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Extract client keys from the role-generated profile
+      # sed (not cut -d=): wg keys are base64 ENDING in '=' — a cut on '='
+      # truncates the padding and wg rejects the key
+      ansible.builtin.shell: |
+        CLIENT_PRIVATE=$(sed -n 's/^PrivateKey = //p' {{ wg_test_peer_conf }})
+        CLIENT_PSK=$(sed -n 's/^PresharedKey = //p' {{ wg_test_peer_conf }})
+        SERVER_PUB=$(wg show wg0 public-key)
+        SERVER_PORT=$(wg show wg0 listen-port)
+        cat > /tmp/wgtest.conf <<EOF
+        [Interface]
+        Address = {{ wg_test_client_ip }}
+        PrivateKey = ${CLIENT_PRIVATE}
+        [Peer]
+        PublicKey = ${SERVER_PUB}
+        PresharedKey = ${CLIENT_PSK}
+        AllowedIPs = {{ wg_test_server_ip }}/32
+        Endpoint = 10.200.200.1:${SERVER_PORT}
+        PersistentKeepalive = 3
+        EOF
+        chmod 600 /tmp/wgtest.conf
+      changed_when: true
+      no_log: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Bring up the netns client interface
+      ansible.builtin.command: ip netns exec wgtest wg-quick up /tmp/wgtest.conf
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Wait for the handshake (bounded)
+      ansible.builtin.shell: "ip netns exec wgtest wg show wgtest latest-handshakes | grep -vw 0"
+      changed_when: false
+      register: wg_handshake
+      until: wg_handshake.rc == 0
+      retries: 10
+      delay: 3
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Ping the server through the tunnel
+      ansible.builtin.command: ip netns exec wgtest ping -c 3 -W 3 {{ wg_test_server_ip }}
+      changed_when: false
+      register: wg_tunnel_ping
+      until: wg_tunnel_ping.rc == 0
+      retries: 5
+      delay: 2
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Assert server saw the handshake
+      ansible.builtin.shell: "wg show wg0 latest-handshakes | grep -vw 0"
+      changed_when: false
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Assert tunnel round-trip
+      ansible.builtin.assert:
+        that:
+          - wg_handshake.rc == 0
+          - wg_tunnel_ping.rc == 0
+        fail_msg: "no wireguard handshake/round-trip through the tunnel"
+        success_msg: "REAL handshake established: netns peer wgtest ↔ wg0 ({{ wg_test_client_ip }} → {{ wg_test_server_ip }} round-trip)"
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Acceptance | Tear down the test netns
+      ansible.builtin.shell: |
+        ip netns exec wgtest wg-quick down /tmp/wgtest.conf 2>/dev/null || true
+        ip netns del wgtest || true
+        ip link del wg-veth0 2>/dev/null || true
+        rm -f /tmp/wgtest.conf
+      changed_when: true
+      when: ansible_os_family == 'Debian'
+
+    - name: Verify | Report wireguard-tools version
+      ansible.builtin.command: wg --version
+      changed_when: false
+      register: wg_version_out
+
+    - name: Verify | Show wireguard-tools version
+      ansible.builtin.debug:
+        msg: "wireguard-tools reports {{ wg_version_out.stdout | trim }}"
+
+    # NOTE: privileged checks run with become (set on this play) and use
+    # absolute binary paths — the vagrant user's PATH may not include sbin.
