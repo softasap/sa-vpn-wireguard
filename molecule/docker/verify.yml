@@ -1,0 +1,77 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# docker_test skips kernel-touching tasks in the role (module load, sysctl,
+# service, peers), so the acceptance here is: package + config layout +
+# `wg --version` + a config PARSE via `wg-quick strip wg0` — strip renders
+# the config without touching any kernel interface (safe in containers
+# sharing the host kernel).
+- name: Verify wireguard installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert wireguard-tools package present
+      ansible.builtin.assert:
+        that:
+          - "'wireguard-tools' in ansible_facts.packages"
+        fail_msg: "wireguard-tools package is not installed"
+        success_msg: "wireguard-tools package is installed"
+
+    - name: Verify | Stat wireguard layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: wg_layout
+      loop:
+        - /usr/bin/wg
+        - /usr/bin/wg-quick
+        - /etc/wireguard/wg0.conf
+        - /etc/wireguard/server.private
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert wireguard layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ wg_layout.results }}"
+
+    - name: Verify | Assert key material is 0600
+      ansible.builtin.assert:
+        that:
+          - item.stat.mode == '0600'
+        fail_msg: "{{ item.item }} has mode {{ item.stat.mode }} (expected 0600)"
+        success_msg: "{{ item.item }} has sane 0600 permissions"
+      loop: "{{ wg_layout.results }}"
+      when: item.item is search('server.private|wg0.conf')
+
+    - name: Verify | Parse the wg0 config (wg-quick strip, no kernel touch)
+      ansible.builtin.command: wg-quick strip wg0
+      changed_when: false
+      register: wg_strip_out
+
+    - name: Verify | Assert the stripped config carries the interface stanza
+      ansible.builtin.assert:
+        that:
+          - "'[Interface]' in wg_strip_out.stdout"
+          - "'PrivateKey' in wg_strip_out.stdout"
+        fail_msg: "wg0.conf does not parse into a valid wg-quick config"
+        success_msg: "wg0.conf parses cleanly (wg-quick strip)"
+
+    - name: Verify | Report wireguard-tools version
+      ansible.builtin.command: wg --version
+      changed_when: false
+      register: wg_version_out
+
+    - name: Verify | Show wireguard-tools version
+      ansible.builtin.debug:
+        msg: "wireguard-tools reports {{ wg_version_out.stdout | trim }}"
