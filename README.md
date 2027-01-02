@@ -139,6 +139,12 @@ root@wireguard:/etc/wireguard#
 
 
 
+## Migration notes
+
+### From 0.5.0
+
+- `option_allow_unstable_on_debian` — removed. WireGuard has been mainline since kernel 5.6 and is packaged in Debian 11+; the unstable-repo fallback is obsolete.
+
 Copyright and license
 ---------------------
 
