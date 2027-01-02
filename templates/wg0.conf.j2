@@ -4,6 +4,9 @@ SaveConfig = true
 ListenPort = {{ wg_vpn_port }}
 PrivateKey = {{ wg_server_private_key }}
 {% if wg_firewall in ["none", "iptables"] %}
-PostUp = iptables -A FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; iptables -t nat -A POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE; ip6tables -A FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; ip6tables -t nat -A POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE
-PostDown = iptables -D FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; iptables -t nat -D POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE; ip6tables -D FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; ip6tables -t nat -D POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE
+# -w 5: wait for the xtables lock (firewalld holds it periodically — a bare
+# call randomly fails, and a failed PostUp/PostDown wedges the interface)
+PostUp = iptables -w 5 -A FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; iptables -w 5 -t nat -A POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE; ip6tables -w 5 -A FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT; ip6tables -w 5 -t nat -A POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE
+# PostDown is tolerant: a failed -D already means the desired end state
+PostDown = iptables -w 5 -D FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT || true; iptables -w 5 -t nat -D POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE || true; ip6tables -w 5 -D FORWARD -i {{ wg_network_interface | default('wg0') }} -j ACCEPT || true; ip6tables -w 5 -t nat -D POSTROUTING -o {{ wg_out_network_interface | default('eth0') }} -j MASQUERADE || true
 {% endif %}

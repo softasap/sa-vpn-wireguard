@@ -1,16 +1,25 @@
 ---
 # tasks file for sa-vpn-wireguard
 
-  - include_tasks: tasks_wireguard_server.yml
-
-  - include_tasks: tasks_wireguard_firewall.yml
-    when: wg_firewall is defined and (wg_firewall != "none")
-
-  - name: Download Wireguard Artifacts
-    synchronize: mode=pull src="{{ wg_out_dir }}" dest="{{ playbook_dir }}/generated"
-    ignore_errors: yes
-    become: yes
-    when: docker_test is not defined
+  - name: WireGuard | Load server tasks
+    ansible.builtin.include_tasks: tasks_wireguard_server.yml
     tags:
-        - wireguard
+      - wireguard
 
+  - name: WireGuard | Load firewall tasks
+    ansible.builtin.include_tasks: tasks_wireguard_firewall.yml
+    when: wg_firewall is defined and (wg_firewall != "none")
+    tags:
+      - wireguard
+
+  - name: WireGuard | Download WireGuard artifacts
+    ansible.posix.synchronize:
+      mode: pull
+      src: "{{ wg_out_dir }}"
+      dest: "{{ playbook_dir }}/generated"
+    failed_when: false
+    changed_when: false
+    when: docker_test is not defined
+    become: true
+    tags:
+      - wireguard
